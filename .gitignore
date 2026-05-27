@@ -4,3 +4,5 @@ releasecommands.md
 __pycache__/
 data.json
 skill_tree.json
+rental_data.json
+rental_diag.json

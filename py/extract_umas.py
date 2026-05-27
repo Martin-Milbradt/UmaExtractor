@@ -9,6 +9,7 @@ import json
 import os
 import platform
 import queue
+import subprocess
 import sys
 import threading
 import time
@@ -26,6 +27,41 @@ TARGET_PROCESS_NAMES = [
 ]
 PROCESS_KEYWORDS = ["uma", "musume", "derby", "cygames"]
 MAX_WAIT_SECONDS = 120
+
+# --- Direct memory reading for rental character extraction ---
+WINAPI_VM_READ = 0x0010
+WINAPI_QUERY_INFO = 0x0400
+WINAPI_MEM_COMMIT = 0x1000
+WINAPI_PAGE_RW = 0x04
+WINAPI_PAGE_WC = 0x08
+# MsgPack fixstr(18) + "user_trained_chara"
+RENTAL_CHARA_KEY = b"\xb2user_trained_chara"
+
+
+class MemoryBasicInformation(ctypes.Structure):
+    _fields_ = [
+        ("BaseAddress", ctypes.c_void_p),
+        ("AllocationBase", ctypes.c_void_p),
+        ("AllocationProtect", ctypes.c_ulong),
+        ("RegionSize", ctypes.c_size_t),
+        ("State", ctypes.c_ulong),
+        ("Protect", ctypes.c_ulong),
+        ("Type", ctypes.c_ulong),
+    ]
+
+
+if os.name == "nt":
+    ctypes.windll.kernel32.OpenProcess.restype = ctypes.c_void_p
+    ctypes.windll.kernel32.VirtualQueryEx.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.POINTER(MemoryBasicInformation), ctypes.c_size_t,
+    ]
+    ctypes.windll.kernel32.VirtualQueryEx.restype = ctypes.c_size_t
+    ctypes.windll.kernel32.ReadProcessMemory.argtypes = [
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_size_t, ctypes.POINTER(ctypes.c_size_t),
+    ]
+    ctypes.windll.kernel32.ReadProcessMemory.restype = ctypes.c_int
 
 SCAN_SCRIPT = r"""
 console.log("Scanning for veteran character data...");
@@ -316,8 +352,61 @@ def attach_to_game(logger):
     return None, attach_errors, candidates
 
 
-def save_output(character_array, logger):
-    output_file = os.path.abspath("data.json")
+def find_game_pid():
+    """Find the game PID using tasklist (Windows)."""
+    for name in TARGET_PROCESS_NAMES:
+        try:
+            output = subprocess.check_output(
+                ["tasklist", "/fo", "csv", "/fi", f"imagename eq {name}"],
+                text=True, stderr=subprocess.DEVNULL,
+            )
+            for line in output.strip().splitlines()[1:]:
+                parts = line.strip('"').split('","')
+                if len(parts) >= 2:
+                    return int(parts[1])
+        except Exception:
+            continue
+    return None
+
+
+def enumerate_rw_regions(handle, min_size=256 * 1024, max_size=500 * 1024 * 1024):
+    """Enumerate committed read-write memory regions of a process."""
+    k32 = ctypes.windll.kernel32
+    regions: list[tuple[int, int]] = []
+    address = 0
+    mbi = MemoryBasicInformation()
+    mbi_size = ctypes.sizeof(mbi)
+
+    while True:
+        result = k32.VirtualQueryEx(handle, ctypes.c_void_p(address), ctypes.byref(mbi), mbi_size)
+        if result == 0:
+            break
+        base = mbi.BaseAddress or 0
+        size = mbi.RegionSize
+        if (mbi.State == WINAPI_MEM_COMMIT
+                and mbi.Protect in (WINAPI_PAGE_RW, WINAPI_PAGE_WC)
+                and min_size <= size <= max_size):
+            regions.append((base, size))
+        address = base + size
+        if address <= base:
+            break
+
+    return regions
+
+
+def read_process_region(handle, base, size):
+    """Read a memory region from a process. Returns bytes or None."""
+    k32 = ctypes.windll.kernel32
+    buf = ctypes.create_string_buffer(size)
+    bytes_read = ctypes.c_size_t(0)
+    ok = k32.ReadProcessMemory(handle, ctypes.c_void_p(base), buf, size, ctypes.byref(bytes_read))
+    if ok and bytes_read.value > 0:
+        return buf.raw[:bytes_read.value]
+    return None
+
+
+def save_output(character_array, logger, filename="data.json"):
+    output_file = os.path.abspath(filename)
     try:
         with open(output_file, "w", encoding="utf-8") as f:
             json.dump(character_array, f, indent=2, ensure_ascii=False)
@@ -325,7 +414,7 @@ def save_output(character_array, logger):
         return output_file
     except PermissionError:
         docs_folder = os.path.join(os.path.expanduser("~"), "Documents")
-        output_file = os.path.join(docs_folder, "data.json")
+        output_file = os.path.join(docs_folder, filename)
         try:
             with open(output_file, "w", encoding="utf-8") as f:
                 json.dump(character_array, f, indent=2, ensure_ascii=False)
@@ -593,6 +682,203 @@ def run_extraction(logger, progress=None):
             pass
 
 
+def run_rental_extraction(logger, progress=None):
+    """Extract borrowed/rental character data from friends via direct memory reading."""
+    progress_callback = progress
+    if progress_callback is None:
+        def noop_progress(_percent, _status=None):
+            return
+        progress_callback = noop_progress
+
+    def set_progress(percent, status=None):
+        try:
+            bounded = max(0.0, min(100.0, float(percent)))
+        except Exception:
+            bounded = 0.0
+        progress_callback(bounded, status)
+
+    logger("=== Uma Musume Rental Character Extractor ===")
+
+    if os.name != "nt":
+        logger("[X] Rental extraction requires Windows (uses ReadProcessMemory)")
+        set_progress(0, "Windows only")
+        return {"success": False, "error": "windows_only"}
+
+    set_progress(3, "Finding game process...")
+    pid = find_game_pid()
+    if pid is None:
+        logger("[X] Game not found. Make sure Uma Musume is running.")
+        set_progress(0, "Game not found")
+        return {"success": False, "error": "process_not_found"}
+
+    logger(f"[OK] Found game process (PID {pid})")
+    for line in runtime_diagnostics_lines():
+        logger(line)
+    set_progress(8, "Opening process...")
+
+    k32 = ctypes.windll.kernel32
+    handle = k32.OpenProcess(WINAPI_VM_READ | WINAPI_QUERY_INFO, False, pid)
+    if not handle:
+        logger("[X] Could not open process. Try running as administrator.")
+        set_progress(0, "Access denied")
+        return {"success": False, "error": "access_denied"}
+
+    try:
+        set_progress(10, "Enumerating memory regions...")
+        regions = enumerate_rw_regions(handle)
+        regions.sort(key=lambda r: r[1], reverse=True)
+        total_mb = sum(s for _, s in regions) / (1024 * 1024)
+        logger(f"[OK] {len(regions)} RW memory regions ({total_mb:.0f} MB)")
+
+        # Continuous scanning: the game lazy-loads rental data as you scroll.
+        # We scan repeatedly, accumulating results, so scroll through all partners.
+        SCAN_INTERVAL = 2  # seconds between scans
+
+        # Load existing rental_data.json to extend rather than overwrite.
+        characters: list[dict] = []
+        seen: set[tuple] = set()
+        rental_path = os.path.abspath("rental_data.json")
+        try:
+            with open(rental_path, encoding="utf-8") as f:
+                existing = json.load(f)
+            if isinstance(existing, list):
+                for ch in existing:
+                    key = (
+                        ch.get("card_id"),
+                        ch.get("register_time"),
+                        tuple(ch.get("factor_id_array", [])),
+                    )
+                    if key not in seen:
+                        characters.append(ch)
+                        seen.add(key)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            pass
+
+        if characters:
+            logger(f"[OK] Loaded {len(characters)} existing characters from rental_data.json")
+            ranked = sorted(characters, key=lambda c: c.get("rank_score", 0), reverse=True)
+            for i, ch in enumerate(ranked, 1):
+                logger(f"  #{i} card_id={ch.get('card_id', '?')} rank_score={ch.get('rank_score', '?')}")
+        else:
+            logger("[OK] No existing rental_data.json, starting fresh.")
+
+        total_hits = 0
+        total_errors = 0
+
+        logger("Scanning continuously. Scroll through your inheritance partners now!")
+        logger("(Press Ctrl+C to stop and save)")
+
+        start_time = time.time()
+
+        try:
+            while True:
+                scan_new = 0
+                for base, size in regions:
+                    data = read_process_region(handle, base, size)
+                    if not data:
+                        continue
+
+                    offset = 0
+                    while True:
+                        idx = data.find(RENTAL_CHARA_KEY, offset)
+                        if idx == -1:
+                            break
+                        total_hits += 1
+
+                        value_start = idx + len(RENTAL_CHARA_KEY)
+                        chunk = data[value_start:value_start + 512 * 1024]
+
+                        try:
+                            unpacker = msgpack.Unpacker(raw=False)
+                            unpacker.feed(chunk)
+                            char_data = unpacker.unpack()
+                            if isinstance(char_data, dict) and "card_id" in char_data:
+                                dedup_key = (
+                                    char_data.get("card_id"),
+                                    char_data.get("register_time"),
+                                    tuple(char_data.get("factor_id_array", [])),
+                                )
+                                if dedup_key not in seen:
+                                    characters.append(char_data)
+                                    seen.add(dedup_key)
+                                    scan_new += 1
+                                    card = char_data.get("card_id", "?")
+                                    rank = char_data.get("rank_score", "?")
+                                    logger(f"  #{len(characters)} card_id={card} rank_score={rank}")
+                                    if "succession_chara_array" not in char_data:
+                                        logger(f"    [WARN] No parent data (succession_chara_array) for card_id={card}")
+                                    if "race_result_list" not in char_data:
+                                        logger(f"    [WARN] No race results (race_result_list) for card_id={card}")
+                        except Exception:
+                            total_errors += 1
+
+                        offset = idx + 1
+
+                if scan_new > 0:
+                    logger(f"[+] {scan_new} new, {len(characters)} total")
+
+                elapsed = int(time.time() - start_time)
+                pct = min(85, 15 + len(characters))
+                set_progress(pct, f"Found {len(characters)} rental umas. {elapsed}s elapsed...")
+                time.sleep(SCAN_INTERVAL)
+        except KeyboardInterrupt:
+            logger("\n[OK] Stopped by user.")
+
+        logger(f"[DIAG] Total pattern hits: {total_hits}, decode errors: {total_errors}")
+
+        if not characters:
+            logger("[X] No rental character data found.")
+            logger("Troubleshooting:")
+            logger("  1. Open a friend's profile or the inheritance partner selection screen")
+            logger("  2. Make sure friend/rental character data is loaded and visible")
+            logger("  3. Wait a few seconds for data to load, then try again")
+            set_progress(0, "No rental data found")
+            return {"success": False, "error": "no_data"}
+
+        logger(f"[OK] Found {len(characters)} unique rental characters")
+        missing_parents = sum(1 for c in characters if "succession_chara_array" not in c)
+        missing_races = sum(1 for c in characters if "race_result_list" not in c)
+        if missing_parents:
+            logger(f"[WARN] {missing_parents}/{len(characters)} characters missing parent data (succession_chara_array)")
+        if missing_races:
+            logger(f"[WARN] {missing_races}/{len(characters)} characters missing race results (race_result_list)")
+        set_progress(90, "Scrubbing personal fields...")
+        for char in characters:
+            char.pop("viewer_id", None)
+            char.pop("owner_viewer_id", None)
+
+        set_progress(95, "Saving rental_data.json...")
+        output_file = save_output(characters, logger, filename="rental_data.json")
+
+        if characters:
+            first = characters[0]
+            logger("Sample rental character:")
+            logger(f"  - card_id: {first.get('card_id', 'N/A')}")
+            logger(f"  - speed: {first.get('speed', 'N/A')}")
+            logger(f"  - stamina: {first.get('stamina', 'N/A')}")
+            logger(f"  - power: {first.get('power', 'N/A')}")
+            logger(f"  - guts: {first.get('guts', 'N/A')}")
+            logger(f"  - wisdom: {first.get('wiz', 'N/A')}")
+            if "factor_id_array" in first:
+                logger(f"  - factors: {first['factor_id_array']}")
+
+        logger(f"[SUCCESS] Extracted {len(characters)} rental umas to rental_data.json")
+        set_progress(100, f"Done. Extracted {len(characters)} rental umas.")
+        return {
+            "success": True,
+            "count": len(characters),
+            "output_file": output_file,
+            "mode": "rental",
+        }
+    except Exception as e:
+        logger(f"[X] Error: {e}")
+        logger(traceback.format_exc())
+        set_progress(0, "Extraction failed")
+        return {"success": False, "error": "processing_failed", "details": str(e)}
+    finally:
+        k32.CloseHandle(handle)
+
+
 class UmaExtractorApp:
     def __init__(self, root):
         self.root = root
@@ -622,13 +908,12 @@ class UmaExtractorApp:
         container = ttk.Frame(self.root, padding=12)
         container.pack(fill=tk.BOTH, expand=True)
 
-        title = ttk.Label(container, text="Uma Musume Veteran Data Extractor", font=("Segoe UI", 14, "bold"))
+        title = ttk.Label(container, text="Uma Musume Data Extractor", font=("Segoe UI", 14, "bold"))
         title.pack(anchor="w")
 
         help_text = (
-            "1) Open Uma Musume and go to Enhance -> List (Veteran List)\n"
-            "2) Click Start Extraction\n"
-            "3) Wait for completion, then check data.json"
+            "Veterans: Go to Enhance -> List, click Extract Veterans\n"
+            "Rental: Open a friend list/inheritance screen, click Extract Rental"
         )
         help_label = ttk.Label(container, text=help_text, justify=tk.LEFT)
         help_label.pack(anchor="w", pady=(6, 10))
@@ -636,8 +921,11 @@ class UmaExtractorApp:
         btn_row = ttk.Frame(container)
         btn_row.pack(fill=tk.X, pady=(0, 8))
 
-        self.start_btn = ttk.Button(btn_row, text="Start Extraction", command=self._start_extraction)
+        self.start_btn = ttk.Button(btn_row, text="Extract Veterans", command=self._start_extraction)
         self.start_btn.pack(side=tk.LEFT)
+
+        self.rental_btn = ttk.Button(btn_row, text="Extract Rental", command=self._start_rental_extraction)
+        self.rental_btn.pack(side=tk.LEFT, padx=(8, 0))
 
         self.open_btn = ttk.Button(btn_row, text="Open Output Folder", command=self._open_output_folder)
         self.open_btn.pack(side=tk.LEFT, padx=(8, 0))
@@ -678,26 +966,39 @@ class UmaExtractorApp:
 
     def _set_running(self, running):
         self.is_running = running
-        if running:
-            self.start_btn.configure(state=tk.DISABLED)
-        else:
-            self.start_btn.configure(state=tk.NORMAL)
+        state = tk.DISABLED if running else tk.NORMAL
+        self.start_btn.configure(state=state)
+        self.rental_btn.configure(state=state)
 
-    def _start_extraction(self):
-        if self.is_running:
-            return
+    def _clear_and_start(self):
         self.log_box.configure(state=tk.NORMAL)
         self.log_box.delete("1.0", tk.END)
         self.log_box.configure(state=tk.DISABLED)
         self.progress_var.set(0.0)
-        self.status_var.set("Running extraction...")
         self._set_running(True)
 
+    def _start_extraction(self):
+        if self.is_running:
+            return
+        self._clear_and_start()
+        self.status_var.set("Extracting veterans...")
         worker = threading.Thread(target=self._worker_run_extraction, daemon=True)
+        worker.start()
+
+    def _start_rental_extraction(self):
+        if self.is_running:
+            return
+        self._clear_and_start()
+        self.status_var.set("Extracting rental umas...")
+        worker = threading.Thread(target=self._worker_run_rental, daemon=True)
         worker.start()
 
     def _worker_run_extraction(self):
         result = run_extraction(self._enqueue_log, progress=self._enqueue_progress)
+        self.message_queue.put(("done", result))
+
+    def _worker_run_rental(self):
+        result = run_rental_extraction(self._enqueue_log, progress=self._enqueue_progress)
         self.message_queue.put(("done", result))
 
     def _drain_queue(self):
@@ -720,8 +1021,9 @@ class UmaExtractorApp:
                     if payload.get("success"):
                         self.last_output_file = payload.get("output_file")
                         count = payload.get("count", 0)
+                        mode = payload.get("mode", "veteran")
                         self.progress_var.set(100.0)
-                        self.status_var.set(f"Done. Extracted {count} veteran umas.")
+                        self.status_var.set(f"Done. Extracted {count} {mode} umas.")
                     else:
                         self.status_var.set("Extraction failed. See log for details.")
         except queue.Empty:
@@ -756,6 +1058,15 @@ def run_cli():
     return 0 if result.get("success") else 1
 
 
+def run_rental_cli():
+    def logger(msg):
+        print(msg)
+
+    result = run_rental_extraction(logger)
+    safe_pause()
+    return 0 if result.get("success") else 1
+
+
 def run_gui():
     root = tk.Tk()
     UmaExtractorApp(root)
@@ -763,6 +1074,9 @@ def run_gui():
 
 
 if __name__ == "__main__":
-    if "--cli" in sys.argv:
+    if "--rental" in sys.argv:
+        sys.exit(run_rental_cli())
+    elif "--cli" in sys.argv:
         sys.exit(run_cli())
-    run_gui()
+    else:
+        run_gui()
